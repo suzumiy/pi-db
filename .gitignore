@@ -15,3 +15,6 @@ Thumbs.db
 *.log
 *.tgz
 *.zip
+
+# 本地设计文档（含本机/内网信息，不随仓库分发）
+DESIGN.md
