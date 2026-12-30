@@ -67,6 +67,8 @@ class FormShell implements Focusable {
 	private idx = 0; // 0..rows.length-1 = 字段；rows.length+i = action；rows.length+actions.length = 保存
 	private errMsg = "";
 	private paste = false; // bracketed paste 跨 chunk 状态
+	/** 每个字段的编辑游标（按字符索引，兼容中文/emoji）；枚举与 action 行不用 */
+	private cursors: number[];
 	private cached: { w: number; lines: string[] } | undefined;
 
 	constructor(
@@ -77,6 +79,8 @@ class FormShell implements Focusable {
 	) {
 		this.rows = spec.rows;
 		this.actionResults = spec.actions.map(() => "");
+		// 初始游标落在值末尾（保留旧行为：进入字段即可直接追加）
+		this.cursors = this.rows.map((r) => Array.from(r.value).length);
 	}
 
 	get totalRows(): number {
@@ -101,13 +105,29 @@ class FormShell implements Focusable {
 		return m;
 	}
 
-	/** 粘贴块插入：过滤控制字符与换行（单行字段）；数字字段只收数字 */
-	private insertChunk(r: FormRow, text: string): void {
+	/** 该行游标位置（钳到当前值长度内，防止值被外部改动后越界） */
+	private cursorOf(i: number, r: FormRow): number {
+		const len = Array.from(r.value).length;
+		return Math.min(this.cursors[i] ?? len, len);
+	}
+
+	/** 在游标处插入字符（游标随之后移）；数字字段只收数字 */
+	private insertAtCursor(i: number, r: FormRow, text: string): void {
+		const chars = Array.from(r.value);
+		let cur = this.cursorOf(i, r);
 		for (const ch of text) {
 			if (ch < " " || ch === "\x7f") continue;
 			if (r.kind === "number" && !/[0-9]/.test(ch)) continue;
-			r.value += ch;
+			chars.splice(cur, 0, ch);
+			cur++;
 		}
+		r.value = chars.join("");
+		this.cursors[i] = cur;
+	}
+
+	/** 粘贴块插入：过滤控制字符与换行（单行字段）；数字字段只收数字 */
+	private insertChunk(i: number, r: FormRow, text: string): void {
+		this.insertAtCursor(i, r, text);
 		this.afterChange();
 	}
 
@@ -157,12 +177,19 @@ class FormShell implements Focusable {
 				void ch;
 			} else {
 				const secret = r.kind === "secret";
-				const shown = secret ? "•".repeat(r.value.length) : r.value;
-				const display = shown || (isSel ? "" : t.fg("dim", r.placeholder ?? ""));
+				// 掩码按字符数打点：游标也是按字符索引，两边口径必须一致
+				const chars = secret ? Array.from(r.value, () => "•") : Array.from(r.value);
+				const shown = chars.join("");
 				if (isSel) {
-					// 文本光标：CURSOR_MARKER + 假光标 cell（Focusable 规范，见 tui.md）
-					valueCell = `${t.fg("accent", display)}${CURSOR_MARKER}${renderFakeCursor(" ")}`;
+					// 文本光标：按 pi-tui 标准写法，把光标所在字符交给假光标（末尾用空格），
+					// 后段从游标后一位开始，不额外插入空白；硬件光标由 CURSOR_MARKER 定位
+					const cur = this.cursorOf(i, r);
+					const atCursor = chars[cur];
+					const before = t.fg("accent", chars.slice(0, cur).join(""));
+					const after = t.fg("accent", chars.slice(atCursor === undefined ? cur : cur + 1).join(""));
+					valueCell = `${before}${CURSOR_MARKER}${renderFakeCursor(atCursor === undefined ? " " : t.fg("accent", atCursor))}${after}`;
 				} else {
+					const display = shown || t.fg("dim", r.placeholder ?? "");
 					valueCell = r.value ? t.fg("toolOutput", display) : t.fg("dim", display);
 				}
 			}
@@ -212,7 +239,9 @@ class FormShell implements Focusable {
 		if (desc) body.push(clipToWidth(`  ${desc}`, inner));
 
 		body.push("");
-		body.push(clipToWidth(`  ${t.fg("dim", "↑↓ 移动 · 直接键入编辑 · ←→/空格 循环枚举 · enter 下一项/保存 · esc 取消")}`, inner));
+		// 底部提示拆两行：单行宽度会超出最小弹窗宽度 50 被截断，导致末尾「esc 取消」显示不全
+		body.push(clipToWidth(`  ${t.fg("dim", "↑↓ 移动 · 直接键入 · ←→ 移光标/切换枚举")}`, inner));
+		body.push(clipToWidth(`  ${t.fg("dim", "enter 下一项/保存 · esc 取消")}`, inner));
 
 		const framed = drawFrame(body, w, t, "muted");
 		framed[0] = labeledTopBorder(w, t, "muted", ` ${t.fg("accent", t.bold(this.spec.title))} `, 1);
@@ -302,30 +331,47 @@ class FormShell implements Focusable {
 			return;
 		}
 
+		// 文本字段光标左右移动：卡在边界则不重绘
+		if (matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
+			const cur = this.cursorOf(this.idx, r);
+			const len = Array.from(r.value).length;
+			const next = matchesKey(data, Key.left) ? Math.max(0, cur - 1) : Math.min(len, cur + 1);
+			if (next !== cur) {
+				this.cursors[this.idx] = next;
+				this.refresh();
+			}
+			return;
+		}
+
 		// bracketed paste：终端粘贴一次性到达（\x1b[200~内容\x1b[201~），跨 chunk 拼接
 		if (data.includes("\x1b[200~")) {
 			this.paste = true;
 			const chunk = data.replace(/\x1b\[200~/g, "");
 			if (data.includes("\x1b[201~")) {
 				this.paste = false;
-				this.insertChunk(r, chunk.replace(/\x1b\[201~/g, ""));
+				this.insertChunk(this.idx, r, chunk.replace(/\x1b\[201~/g, ""));
 			} else {
-				this.insertChunk(r, chunk);
+				this.insertChunk(this.idx, r, chunk);
 			}
 			return;
 		}
 		if (this.paste) {
 			if (data.includes("\x1b[201~")) {
 				this.paste = false;
-				this.insertChunk(r, data.replace(/\x1b\[201~/g, ""));
+				this.insertChunk(this.idx, r, data.replace(/\x1b\[201~/g, ""));
 			} else {
-				this.insertChunk(r, data);
+				this.insertChunk(this.idx, r, data);
 			}
 			return;
 		}
-		// 文本/掩码/数字：直接键入
+		// 文本/掩码/数字：backspace 删游标前一个字符（不是固定删尾）
 		if (matchesKey(data, Key.backspace)) {
-			r.value = [...r.value].slice(0, -1).join("");
+			const chars = Array.from(r.value);
+			const cur = this.cursorOf(this.idx, r);
+			if (cur === 0) return;
+			chars.splice(cur - 1, 1);
+			r.value = chars.join("");
+			this.cursors[this.idx] = cur - 1;
 			this.afterChange();
 			return;
 		}
@@ -335,10 +381,10 @@ class FormShell implements Focusable {
 			this.refresh();
 			return;
 		}
-		// 单可打印字符（数字字段只收数字）
+		// 单可打印字符（数字字段只收数字）：插入游标处
 		if (data.length === 1 && data >= " " && data !== "\x7f") {
 			if (r.kind === "number" && !/[0-9]/.test(data)) return;
-			r.value += data;
+			this.insertAtCursor(this.idx, r, data);
 			this.errMsg = "";
 			this.refresh();
 		}

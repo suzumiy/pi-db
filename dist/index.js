@@ -9313,6 +9313,7 @@ var init_conn_form = __esm({
         this.done = done;
         this.rows = spec.rows;
         this.actionResults = spec.actions.map(() => "");
+        this.cursors = this.rows.map((r) => Array.from(r.value).length);
       }
       tui;
       theme;
@@ -9328,6 +9329,8 @@ var init_conn_form = __esm({
       errMsg = "";
       paste = false;
       // bracketed paste 跨 chunk 状态
+      /** 每个字段的编辑游标（按字符索引，兼容中文/emoji）；枚举与 action 行不用 */
+      cursors;
       cached;
       get totalRows() {
         return this.rows.length + this.spec.actions.length + 1;
@@ -9347,13 +9350,27 @@ var init_conn_form = __esm({
         for (const r of this.rows) m.set(r.id, r.value);
         return m;
       }
-      /** 粘贴块插入：过滤控制字符与换行（单行字段）；数字字段只收数字 */
-      insertChunk(r, text) {
+      /** 该行游标位置（钳到当前值长度内，防止值被外部改动后越界） */
+      cursorOf(i, r) {
+        const len = Array.from(r.value).length;
+        return Math.min(this.cursors[i] ?? len, len);
+      }
+      /** 在游标处插入字符（游标随之后移）；数字字段只收数字 */
+      insertAtCursor(i, r, text) {
+        const chars = Array.from(r.value);
+        let cur = this.cursorOf(i, r);
         for (const ch of text) {
           if (ch < " " || ch === "\x7F") continue;
           if (r.kind === "number" && !/[0-9]/.test(ch)) continue;
-          r.value += ch;
+          chars.splice(cur, 0, ch);
+          cur++;
         }
+        r.value = chars.join("");
+        this.cursors[i] = cur;
+      }
+      /** 粘贴块插入：过滤控制字符与换行（单行字段）；数字字段只收数字 */
+      insertChunk(i, r, text) {
+        this.insertAtCursor(i, r, text);
         this.afterChange();
       }
       /** 值变更后的统一出口：业务联动钩子 + 清校验错误 + 重绘 */
@@ -9391,11 +9408,16 @@ var init_conn_form = __esm({
             void ch;
           } else {
             const secret = r.kind === "secret";
-            const shown = secret ? "\u2022".repeat(r.value.length) : r.value;
-            const display = shown || (isSel ? "" : t.fg("dim", r.placeholder ?? ""));
+            const chars = secret ? Array.from(r.value, () => "\u2022") : Array.from(r.value);
+            const shown = chars.join("");
             if (isSel) {
-              valueCell = `${t.fg("accent", display)}${CURSOR_MARKER2}${renderFakeCursor2(" ")}`;
+              const cur = this.cursorOf(i, r);
+              const atCursor = chars[cur];
+              const before = t.fg("accent", chars.slice(0, cur).join(""));
+              const after = t.fg("accent", chars.slice(atCursor === void 0 ? cur : cur + 1).join(""));
+              valueCell = `${before}${CURSOR_MARKER2}${renderFakeCursor2(atCursor === void 0 ? " " : t.fg("accent", atCursor))}${after}`;
             } else {
+              const display = shown || t.fg("dim", r.placeholder ?? "");
               valueCell = r.value ? t.fg("toolOutput", display) : t.fg("dim", display);
             }
           }
@@ -9418,7 +9440,8 @@ var init_conn_form = __esm({
         body.push("");
         if (desc) body.push(clipToWidth(`  ${desc}`, inner));
         body.push("");
-        body.push(clipToWidth(`  ${t.fg("dim", "\u2191\u2193 \u79FB\u52A8 \xB7 \u76F4\u63A5\u952E\u5165\u7F16\u8F91 \xB7 \u2190\u2192/\u7A7A\u683C \u5FAA\u73AF\u679A\u4E3E \xB7 enter \u4E0B\u4E00\u9879/\u4FDD\u5B58 \xB7 esc \u53D6\u6D88")}`, inner));
+        body.push(clipToWidth(`  ${t.fg("dim", "\u2191\u2193 \u79FB\u52A8 \xB7 \u76F4\u63A5\u952E\u5165 \xB7 \u2190\u2192 \u79FB\u5149\u6807/\u5207\u6362\u679A\u4E3E")}`, inner));
+        body.push(clipToWidth(`  ${t.fg("dim", "enter \u4E0B\u4E00\u9879/\u4FDD\u5B58 \xB7 esc \u53D6\u6D88")}`, inner));
         const framed = drawFrame(body, w, t, "muted");
         framed[0] = labeledTopBorder(w, t, "muted", ` ${t.fg("accent", t.bold(this.spec.title))} `, 1);
         this.cached = { w, lines: framed };
@@ -9493,28 +9516,43 @@ var init_conn_form = __esm({
           }
           return;
         }
+        if (matchesKey2(data, Key2.left) || matchesKey2(data, Key2.right)) {
+          const cur = this.cursorOf(this.idx, r);
+          const len = Array.from(r.value).length;
+          const next = matchesKey2(data, Key2.left) ? Math.max(0, cur - 1) : Math.min(len, cur + 1);
+          if (next !== cur) {
+            this.cursors[this.idx] = next;
+            this.refresh();
+          }
+          return;
+        }
         if (data.includes("\x1B[200~")) {
           this.paste = true;
           const chunk = data.replace(/\x1b\[200~/g, "");
           if (data.includes("\x1B[201~")) {
             this.paste = false;
-            this.insertChunk(r, chunk.replace(/\x1b\[201~/g, ""));
+            this.insertChunk(this.idx, r, chunk.replace(/\x1b\[201~/g, ""));
           } else {
-            this.insertChunk(r, chunk);
+            this.insertChunk(this.idx, r, chunk);
           }
           return;
         }
         if (this.paste) {
           if (data.includes("\x1B[201~")) {
             this.paste = false;
-            this.insertChunk(r, data.replace(/\x1b\[201~/g, ""));
+            this.insertChunk(this.idx, r, data.replace(/\x1b\[201~/g, ""));
           } else {
-            this.insertChunk(r, data);
+            this.insertChunk(this.idx, r, data);
           }
           return;
         }
         if (matchesKey2(data, Key2.backspace)) {
-          r.value = [...r.value].slice(0, -1).join("");
+          const chars = Array.from(r.value);
+          const cur = this.cursorOf(this.idx, r);
+          if (cur === 0) return;
+          chars.splice(cur - 1, 1);
+          r.value = chars.join("");
+          this.cursors[this.idx] = cur - 1;
           this.afterChange();
           return;
         }
@@ -9526,7 +9564,7 @@ var init_conn_form = __esm({
         }
         if (data.length === 1 && data >= " " && data !== "\x7F") {
           if (r.kind === "number" && !/[0-9]/.test(data)) return;
-          r.value += data;
+          this.insertAtCursor(this.idx, r, data);
           this.errMsg = "";
           this.refresh();
         }

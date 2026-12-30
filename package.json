@@ -2,7 +2,6 @@
 	"name": "pi-db",
 	"version": "0.1.0",
 	"description": "Database access extension for pi: session-scoped connections, env-gated write access, AES-GCM sealed credentials.",
-	"type": "module",
 	"license": "MIT",
 	"keywords": [
 		"pi-package",

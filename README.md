@@ -102,6 +102,7 @@ npm run build:watch  # 监听模式
 ```
 
 - 扩展入口为 `dist/index.js`；修改 `src/` 后需要重新构建（或运行 `build:watch`）才生效
+- `package.json` **故意不写 `"type": "module"`**：pi 用 jiti 异步加载扩展，若声明 type=module，jiti 会走原生 `import()` 并命中 Node 的 ESM 模块缓存，导致 `/reload` 永远拿到旧版 `dist`（必须重启 pi）。去掉后 jiti 走 babel 转译 + 内容哈希缓存，`/reload` 才能热更新（代价：每次构建后首次启动多一次转译开销）
 - `typebox` 内联打进 `dist/index.js`，`mysql2` 保持外部依赖并在首次连接时动态加载
 - `@earendil-works/pi-coding-agent`、`@earendil-works/pi-tui` 由 pi 宿主提供，声明在 `peerDependencies`
 
